@@ -1,0 +1,122 @@
+'use strict';
+/* ====================== DUEL — SERVEUR MULTIJOUEUR ======================
+   Node.js + ws. Sert aussi les fichiers du jeu (http://localhost:8080).
+   Autoritaire : le serveur simule les déplacements, tirs (hitscan), dégâts, zones de touche (tête ×3, corps ×1, jambes ×0,75),
+   réapparitions et scores. Les clients n'envoient que leurs commandes (touches, angle de visée).
+   Salles publiques (matchmaking automatique) et privées (code à 4 lettres), reconnexion 30 s avec jeton. */
+const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+let WebSocketServer; try{ WebSocketServer=require('ws').WebSocketServer||require('ws').Server; }catch(e){ console.error('Module "ws" introuvable : lance "npm install" dans le dossier server.'); process.exit(1); }
+const DATA=(()=>{ const j=path.join(__dirname,'data.json'); if(fs.existsSync(j)) return JSON.parse(fs.readFileSync(j,'utf8')); return require('./datalite'); })(), WEAPONS=DATA.weapons, AGENTS=DATA.agents, WALK=DATA.walk, HEAD_Z=DATA.hit.head, LEG_Z=DATA.hit.leg;
+const MAPS=DATA.maps.map(m=>{ const w=m.w,h=m.h; return Object.assign(m,{grid:m.rows,hg:m.heights}); });
+const PORT=+process.env.PORT||8080, TICK=30, SNAP_EVERY=2, MAXP=8, KILLS=+process.env.DUEL_KILLS||20, MATCH_SECS=+process.env.DUEL_SECS||300, REWIND=.1;
+const WEB=path.join(__dirname,'..'), MIME={'.html':'text/html; charset=utf-8','.js':'text/javascript','.css':'text/css','.json':'application/json'};
+const srv=http.createServer((q,r)=>{ let u=decodeURIComponent((q.url||'/').split('?')[0]); if(u==='/') u='/index.html'; const f=path.normalize(path.join(WEB,u)); if(!f.startsWith(WEB)||u.startsWith('/server')){ r.writeHead(403); return r.end('403'); }
+  fs.readFile(f,(e,b)=>{ if(e){ r.writeHead(404); return r.end('404'); } r.writeHead(200,{'Content-Type':MIME[path.extname(f)]||'application/octet-stream'}); r.end(b); }); });
+const wss=new WebSocketServer({server:srv});
+
+/* ---------- géométrie (même logique que le client) ---------- */
+function cell(M,x,y){ return (x<0||y<0||x>=M.w||y>=M.h)?1:M.grid[y][x]; }
+function gh(M,x,y){ if(!M.hg) return 0; const ix=Math.floor(x),iy=Math.floor(y); return (ix<0||iy<0||ix>=M.w||iy>=M.h)?0:M.hg[iy*M.w+ix]; }
+function canStand(M,x,y,r){ return !cell(M,Math.floor(x-r),Math.floor(y-r))&&!cell(M,Math.floor(x+r),Math.floor(y-r))&&!cell(M,Math.floor(x-r),Math.floor(y+r))&&!cell(M,Math.floor(x+r),Math.floor(y+r)); }
+function stepOK(M,e,x,y){ if(!M.hg) return true; const r=.2,m=e.z+.22; return gh(M,x-r,y-r)<=m&&gh(M,x+r,y-r)<=m&&gh(M,x-r,y+r)<=m&&gh(M,x+r,y+r)<=m; }
+function move(M,e,dx,dy){ if(canStand(M,e.x+dx,e.y,.2)&&stepOK(M,e,e.x+dx,e.y)) e.x+=dx; if(canStand(M,e.x,e.y+dy,.2)&&stepOK(M,e,e.x,e.y+dy)) e.y+=dy; }
+function cast(M,ox,oy,dx,dy){ let mx=Math.floor(ox),my=Math.floor(oy); const ddx=Math.abs(1/(dx||1e-9)),ddy=Math.abs(1/(dy||1e-9)); let sx,sy,sdx,sdy;
+  if(dx<0){sx=-1;sdx=(ox-mx)*ddx}else{sx=1;sdx=(mx+1-ox)*ddx} if(dy<0){sy=-1;sdy=(oy-my)*ddy}else{sy=1;sdy=(my+1-oy)*ddy}
+  let side=0,n=0; while(n++<140){ if(sdx<sdy){sdx+=ddx;mx+=sx;side=0}else{sdy+=ddy;my+=sy;side=1} { const c=cell(M,mx,my); if(c&&c!==10) break; } } return side===0?sdx-ddx:sdy-ddy; }
+
+/* ---------- salles ---------- */
+const rooms=new Map(); let nextId=1;
+function code(){ const A='ABCDEFGHJKLMNPQRSTUVWXYZ'; let c; do{ c=''; for(let i=0;i<4;i++) c+=A[Math.random()*A.length|0]; }while(rooms.has(c)); return c; }
+function newRoom(priv,mapId){ const M=MAPS[(mapId!=null&&MAPS[mapId])?mapId:Math.random()*MAPS.length|0], r={code:code(),priv,M,players:new Map(),tick:0,t0:Date.now(),state:'live',endAt:0,events:[],hist:[],time:MATCH_SECS}; rooms.set(r.code,r); log('salle '+r.code+(priv?' (privée)':' (publique)')+' carte '+M.name); return r; }
+function log(s){ console.log(new Date().toISOString().slice(11,19)+' '+s); }
+function spawnPoint(r,p){ if(process.env.DUEL_TEST){ const L=r.M.spawns[0]; return L[(p.id*2)%L.length]; } const all=r.M.spawns[0].concat(r.M.spawns[1]); const sc=all.map(s=>{ let m=1e9; for(const o of r.players.values()){ if(o===p||!o.alive) continue; m=Math.min(m,Math.hypot(o.x-s[0],o.y-s[1])); } return {s,m}; }).sort((a,b)=>b.m-a.m); return sc[Math.random()*Math.min(4,sc.length)|0].s; }
+function respawn(r,p){ const s=spawnPoint(r,p), W=WEAPONS[p.weapon], A=AGENTS[p.agent]; Object.assign(p,{x:s[0],y:s[1],z:0,vx:0,vy:0,vz:0,a:Math.random()*6.28,pitch:0,hp:A.hp,maxhp:A.hp,alive:true,respawnT:0,spawnT:1.5,cur:0,ammo:[W.mag,WEAPONS[5].mag],reload:0,cd:0,abCd:0,boost:0,dash:0,shieldT:0,tele:(p.tele||0)+1}); }
+function addPlayer(r,ws,j,fid){ const id=fid||nextId++, p={id,token:crypto.randomBytes(8).toString('hex'),name:String(j.name||'Joueur').slice(0,14),agent:Math.max(0,Math.min(AGENTS.length-1,j.agent|0)),weapon:Math.max(0,Math.min(4,j.weapon|0)),ws,kills:0,deaths:0,input:{mx:0,my:0,a:0,pitch:0,fire:false,jump:false,crouch:false,seq:0},ack:0,crouch:0,disc:0,lastFire:false,hist:[]};
+  r.players.set(id,p); respawn(r,p); return p; }
+function send(p,o){ if(p.ws&&p.ws.readyState===1){ try{ p.ws.send(JSON.stringify(o)); }catch(e){} } }
+function bcast(r,o){ for(const p of r.players.values()) send(p,o); }
+function roomInfo(r,p){ return {t:'welcome',id:p.id,token:p.token,code:r.code,priv:r.priv,map:r.M.id,mapName:r.M.name,kills:KILLS,time:r.time,players:r.players.size}; }
+
+/* ---------- IA : des bots comblent les places vides (au moins MINP combattants par salle) ---------- */
+const MINP=+process.env.DUEL_MINP||6, BOTN=['Kira','Odin','Lynx','Mako','Zed','Vex','Juno','Rook','Echo','Axel','Nyx','Sol'];
+const humans=r=>{ let n=0; for(const p of r.players.values()) if(!p.bot) n++; return n; };
+function fillBots(r){ const h=humans(r); let b=r.players.size-h;
+  while(h>0&&h+b<MINP){ const id=nextId++, p=addPlayer(r,null,{name:'🤖 '+BOTN[id%BOTN.length],agent:id%AGENTS.length,weapon:[0,1,2,3][id%4]},id); p.bot=true; p.bs={t:0,sd:1,wa:Math.random()*6.28}; b++; }
+  while(b>0&&h+b>MINP||(h===0&&b>0)){ const bot=[...r.players.values()].find(p=>p.bot); if(!bot) break; r.players.delete(bot.id); b--; } }
+function botThink(r,p,dt){ const i=p.input, bs=p.bs; if(!p.alive){ i.fire=false; return; }
+  let tg=null,bd=1e9; for(const o of r.players.values()){ if(o===p||!o.alive||o.spawnT>0) continue; const d=Math.hypot(o.x-p.x,o.y-p.y); if(d<bd&&d<22&&cast(r.M,p.x,p.y,(o.x-p.x)/d,(o.y-p.y)/d)>=d-.1){ bd=d; tg=o; } }
+  bs.t-=dt; if(bs.t<=0){ bs.t=.6+Math.random()*1.2; bs.sd=Math.random()<.5?-1:1; }
+  if(tg){ const want=Math.atan2(tg.y-p.y,tg.x-p.x); let df=want-p.a; df=Math.atan2(Math.sin(df),Math.cos(df)); const mxT=4*dt; i.a=p.a+Math.max(-mxT,Math.min(mxT,df))+(Math.random()-.5)*.02; i.pitch=0; i.my=bd>7?1:(bd<3?-.6:0); i.mx=bs.sd*.8; i.fire=Math.abs(df)<.1+bd*.004&&Math.random()<.8; i.jump=Math.random()<.004; bs.wa=i.a; }
+  else { i.fire=false; i.my=1; i.mx=0; const ahead=cast(r.M,p.x,p.y,Math.cos(bs.wa),Math.sin(bs.wa)); if(ahead<1.2||Math.random()<.004){ bs.wa+=(Math.random()<.5?1:-1)*(1+Math.random()*1.6); } let df=bs.wa-p.a; df=Math.atan2(Math.sin(df),Math.cos(df)); i.a=p.a+Math.max(-3*dt,Math.min(3*dt,df)); } }
+
+/* ---------- simulation ---------- */
+function stepPlayer(r,p,dt){
+  const M=r.M, i=p.input, A=AGENTS[p.agent], W=WEAPONS[p.cur===1?5:p.weapon];
+  p.cd=Math.max(0,p.cd-dt); p.abCd=Math.max(0,p.abCd-dt); p.boost=Math.max(0,p.boost-dt); p.dash=Math.max(0,p.dash-dt); p.shieldT=Math.max(0,p.shieldT-dt); p.spawnT=Math.max(0,(p.spawnT||0)-dt); p.flash=Math.max(0,(p.flash||0)-dt);
+  if(!p.alive){ p.respawnT-=dt; if(p.respawnT<=0&&r.state==='live') respawn(r,p); return; }
+  p.a=+i.a||0; p.pitch=Math.max(-.6,Math.min(.6,+i.pitch||0)); p.crouch+=((i.crouch?1:0)-p.crouch)*Math.min(1,dt*10);
+  let mx=Math.max(-1,Math.min(1,+i.mx||0)), my=Math.max(-1,Math.min(1,+i.my||0)); const l=Math.hypot(mx,my); if(l>1){mx/=l;my/=l;}
+  const fx=Math.cos(p.a), fy=Math.sin(p.a), wx=fx*my-fy*mx, wy=fy*my+fx*mx, spd=WALK*A.spd*(1-p.crouch*.5)*(p.boost>0?1.25:1);
+  if(p.dash>0){ p.vx=p.dx*WALK*2.6; p.vy=p.dy*WALK*2.6; } else { const k=Math.min(1,dt*(p.z>gh(M,p.x,p.y)+.01?3:9)); p.vx+=(wx*spd-p.vx)*k; p.vy+=(wy*spd-p.vy)*k; }
+  move(M,p,p.vx*dt,p.vy*dt);
+  const g=gh(M,p.x,p.y); if(i.jump&&p.vz===0&&p.z<=g+.01&&p.crouch<.4) p.vz=2.6;
+  if(p.z>g+.001||p.vz>0){ p.vz-=9.5*dt; p.z+=p.vz*dt; if(p.z<=g&&p.vz<=0){ p.z=g; p.vz=0; } } else if(p.z<g) p.z=Math.min(g,p.z+dt*2.6); else p.z=g;
+  if(p.reload>0){ p.reload-=dt; if(p.reload<=0){ p.reload=0; p.ammo[p.cur]=(p.cur?WEAPONS[5]:WEAPONS[p.weapon]).mag; } }
+  if(i.reload&&!p.reload&&p.ammo[p.cur]<W.mag){ p.reload=W.reload; i.reload=false; }
+  if(i.sw){ p.cur=1-p.cur; p.reload=0; p.cd=Math.max(p.cd,.35); i.sw=false; }
+  if(i.ab&&p.abCd<=0){ const k=A.ab; p.abCd=A.cd; if(k==='heal') p.hp=Math.min(p.maxhp,p.hp+50); else if(k==='shield') p.shieldT=4; else if(k==='boost') p.boost=3; else if(k==='dash'){ p.dash=.25; const ll=Math.hypot(p.vx,p.vy); p.dx=ll>.2?p.vx/ll:fx; p.dy=ll>.2?p.vy/ll:fy; } i.ab=false; }
+  const trig=i.fire&&(W.auto||!p.lastFire); p.lastFire=i.fire;
+  if(trig&&p.cd<=0&&!p.reload){ if(p.ammo[p.cur]>0) fire(r,p,W); else if(!p.reload) p.reload=W.reload; }
+  p.hist.push({t:r.tick,x:p.x,y:p.y,z:p.z}); if(p.hist.length>12) p.hist.shift();
+}
+function posAt(o,tick){ for(let k=o.hist.length-1;k>=0;k--) if(o.hist[k].t<=tick) return o.hist[k]; return o.hist[0]||o; }
+function fire(r,e,W){
+  const M=r.M; e.ammo[e.cur]--; e.cd=W.rate/(e.boost>0?1.8:1); e.flash=.07; const bloom=W.hip*(Math.hypot(e.vx,e.vy)>.5?1.6:1)*(i_ads(e)?0:1)+W.spread;
+  const eye=.5+e.z-e.crouch*.08, rt=Math.round(REWIND*TICK), back=r.tick-rt;
+  for(let q=0;q<W.pellets;q++){ const ang=e.a+(Math.random()-.5)*2*bloom, dx=Math.cos(ang), dy=Math.sin(ang), sl=e.pitch+(Math.random()-.5)*2*bloom*.8, wall=cast(M,e.x,e.y,dx,dy);
+    let best=null,bt=wall,bz=0,bp=null;
+    for(const o of r.players.values()){ if(o===e||!o.alive) continue; const P=posAt(o,back), vx=P.x-e.x, vy=P.y-e.y, t=vx*dx+vy*dy; if(t<.1||t>bt) continue; const perp=Math.abs(vx*dy-vy*dx); if(perp>=.23) continue; const hh=eye+sl*t-P.z; if(hh<-.03||hh>.66) continue; best=o;bt=t;bz=hh;bp=perp; }
+    const ex=e.x+dx*bt, ey=e.y+dy*bt, ez=eye+sl*bt; r.events.push({t:'shot',src:e.id,ex:+ex.toFixed(2),ey:+ey.toFixed(2),ez:+ez.toFixed(2),hit:!!best});
+    if(best){ const zone=(bz>HEAD_Z&&bp<.16)?'head':(bz<LEG_Z?'leg':'body'); let dmg=W.dmg*W.hb[zone]; if(W.falloff) dmg*=Math.max(.25,1-bt/9); damage(r,best,e,dmg,zone==='head'); } }
+}
+function i_ads(){ return false; }
+function damage(r,v,src,amt,head){ if(!v.alive||v.spawnT>0) return; if(v.shieldT>0) amt*=.4; v.hp-=amt; r.events.push({t:'hit',src:src.id,dst:v.id,hp:Math.max(0,Math.round(v.hp)),head:!!head});
+  if(v.hp<=0){ v.hp=0; v.alive=false; v.respawnT=2.8; v.deaths++; src.kills++; r.events.push({t:'kill',src:src.id,dst:v.id,head:!!head}); if(src.kills>=KILLS) endMatch(r); } }
+function endMatch(r){ if(r.state!=='live') return; r.state='ended'; r.endAt=Date.now()+12000; const rank=[...r.players.values()].sort((a,b)=>b.kills-a.kills||a.deaths-b.deaths).map(p=>({id:p.id,name:p.name,k:p.kills,d:p.deaths})); bcast(r,{t:'end',rank}); log('salle '+r.code+' terminée, vainqueur '+(rank[0]&&rank[0].name)); }
+function resetMatch(r){ r.state='live'; r.time=MATCH_SECS; r.t0=Date.now(); for(const p of r.players.values()){ p.kills=0; p.deaths=0; respawn(r,p); } bcast(r,{t:'restart'}); }
+
+setInterval(()=>{ const dt=1/TICK;
+  for(const r of rooms.values()){
+    r.tick++; if(r.tick%30===0) fillBots(r); for(const p of r.players.values()) if(p.bot) botThink(r,p,dt);
+    if(r.state==='live'){ r.time-=dt; if(r.time<=0) endMatch(r); }
+    else if(Date.now()>r.endAt) resetMatch(r);
+    for(const [id,p] of r.players){ if(!p.bot&&p.disc&&Date.now()-p.disc>30000){ r.players.delete(id); log('joueur '+p.name+' retiré (déconnecté)'); continue; } if(r.state==='live'||p.alive) stepPlayer(r,p,dt); }
+    if(!humans(r)&&Date.now()-r.t0>60000){ rooms.delete(r.code); log('salle '+r.code+' fermée'); continue; }
+    if(r.tick%SNAP_EVERY===0){ const ps=[...r.players.values()].map(p=>({id:p.id,x:+p.x.toFixed(3),y:+p.y.toFixed(3),z:+p.z.toFixed(3),a:+p.a.toFixed(3),p:+p.pitch.toFixed(3),hp:Math.round(p.hp),al:p.alive?1:0,w:p.cur?5:p.weapon,k:p.kills,d:p.deaths,n:p.name,ag:p.agent,fl:p.flash>0?1:0,sh:p.shieldT>0?1:0,am:p.ammo[p.cur],ack:p.ack,tl:p.tele,rl:p.reload>0?1:0}));
+      const msg={t:'snap',tick:r.tick,time:Math.round(r.time*10)/10,st:r.state,ps,ev:r.events}; r.events=[]; const s=JSON.stringify(msg); for(const p of r.players.values()) if(p.ws&&p.ws.readyState===1) p.ws.send(s); }
+  } },1000/TICK);
+
+/* ---------- comptes : vérification du jeton Supabase (si SUPABASE_URL / SUPABASE_ANON_KEY définis) ---------- */
+const SB_URL=process.env.SUPABASE_URL||'', SB_KEY=process.env.SUPABASE_ANON_KEY||'', NEED_AUTH=!!(SB_URL&&SB_KEY&&process.env.DUEL_REQUIRE_AUTH!=='0');
+async function verifyJwt(jwt){ if(!NEED_AUTH) return {name:null,uid:null}; if(!jwt) throw new Error('Connexion requise : connecte-toi à ton compte.');
+  const r=await fetch(SB_URL+'/auth/v1/user',{headers:{Authorization:'Bearer '+jwt,apikey:SB_KEY}}); if(!r.ok) throw new Error('Session de compte invalide, reconnecte-toi.');
+  const u=await r.json(); return {uid:u.id,name:(u.user_metadata&&(u.user_metadata.pseudo||u.user_metadata.name))||String(u.email||'Joueur').split('@')[0]}; }
+
+/* ---------- connexions ---------- */
+wss.on('connection',ws=>{
+  let me=null, room=null; ws.on('error',()=>{});
+  ws.on('message',async raw=>{ let m; try{ m=JSON.parse(raw); }catch(e){ return; }
+    if(m.t==='join'&&!me&&!ws.joining){ if(!m.token){ ws.joining=true; try{ const v=await verifyJwt(m.jwt); if(v.name) m.name=v.name; m.uid=v.uid; }catch(e){ ws.joining=false; return ws.send(JSON.stringify({t:'err',msg:e.message})); } ws.joining=false; if(me) return; }
+      if(m.token){ for(const r of rooms.values()) for(const p of r.players.values()) if(p.token===m.token){ me=p; room=r; p.ws=ws; p.disc=0; log(p.name+' reconnecté'); send(p,Object.assign(roomInfo(r,p),{reconnect:true})); return; } return ws.send(JSON.stringify({t:'err',msg:'Session expirée.'})); }
+      if(m.priv){ if(m.code){ room=rooms.get(String(m.code).toUpperCase()); if(!room){ return ws.send(JSON.stringify({t:'err',msg:'Salle introuvable : '+m.code})); } } else room=newRoom(true,m.map>=0?m.map:null); }
+      else { room=[...rooms.values()].find(r=>!r.priv&&humans(r)<MAXP&&r.state==='live')||newRoom(false,m.map>=0?m.map:null); }
+      if(humans(room)>=MAXP){ room=null; return ws.send(JSON.stringify({t:'err',msg:'Salle pleine (8 joueurs max).'})); }
+      me=addPlayer(room,ws,m); send(me,roomInfo(room,me)); log(me.name+' a rejoint '+room.code+' ('+room.players.size+' joueurs)'); return; }
+    if(!me||!room) return;
+    if(m.t==='in'){ const i=me.input; i.mx=m.mx; i.my=m.my; i.a=m.a; i.pitch=m.p; i.fire=!!m.fire; i.jump=!!m.jump; i.crouch=!!m.crouch; if(m.reload) i.reload=true; if(m.sw) i.sw=true; if(m.ab) i.ab=true; if(m.seq>me.ack) me.ack=m.seq; }
+    else if(m.t==='ping') ws.send(JSON.stringify({t:'pong',c:m.c}));
+    else if(m.t==='leave'){ room.players.delete(me.id); me=null; room=null; }
+  });
+  ws.on('close',()=>{ if(me&&room&&room.players.has(me.id)){ me.disc=Date.now(); me.input.fire=false; me.input.mx=me.input.my=0; log(me.name+' déconnecté (réservé 30 s)'); } });
+});
+srv.listen(PORT,()=>{ console.log('DUEL — serveur prêt : http://localhost:'+PORT+'  (WebSocket ws://localhost:'+PORT+')'); });
