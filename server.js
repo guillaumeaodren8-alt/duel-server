@@ -80,8 +80,8 @@ function fire(r,e,W){
     if(best){ const zone=(bz>HEAD_Z&&bp<.16)?'head':(bz<LEG_Z?'leg':'body'); let dmg=W.dmg*W.hb[zone]; if(W.falloff) dmg*=Math.max(.25,1-bt/9); damage(r,best,e,dmg,zone==='head'); } }
 }
 function i_ads(){ return false; }
-function damage(r,v,src,amt,head){ if(!v.alive||v.spawnT>0) return; if(v.shieldT>0) amt*=.4; v.hp-=amt; r.events.push({t:'hit',src:src.id,dst:v.id,hp:Math.max(0,Math.round(v.hp)),head:!!head});
-  if(v.hp<=0){ v.hp=0; v.alive=false; v.respawnT=2.8; v.deaths++; src.kills++; r.events.push({t:'kill',src:src.id,dst:v.id,head:!!head}); if(src.kills>=KILLS) endMatch(r); } }
+function damage(r,v,src,amt,head){ if(!v.alive||v.spawnT>0) return; if(v.shieldT>0) amt*=.4; const before=v.hp; v.hp-=amt; const wi=src.cur?5:src.weapon; r.events.push({t:'hit',src:src.id,dst:v.id,hp:Math.max(0,Math.round(v.hp)),head:!!head,d:Math.max(1,Math.round(Math.min(amt,before))),w:wi});
+  if(v.hp<=0){ v.hp=0; v.alive=false; v.respawnT=2.8; v.deaths++; src.kills++; r.events.push({t:'kill',src:src.id,dst:v.id,head:!!head,w:wi}); if(src.kills>=KILLS) endMatch(r); } }
 function endMatch(r){ if(r.state!=='live') return; r.state='ended'; r.endAt=Date.now()+12000; const rank=[...r.players.values()].sort((a,b)=>b.kills-a.kills||a.deaths-b.deaths).map(p=>({id:p.id,name:p.name,k:p.kills,d:p.deaths})); bcast(r,{t:'end',rank}); log('salle '+r.code+' terminée, vainqueur '+(rank[0]&&rank[0].name)); }
 function resetMatch(r){ r.state='live'; r.time=MATCH_SECS; r.t0=Date.now(); for(const p of r.players.values()){ p.kills=0; p.deaths=0; respawn(r,p); } bcast(r,{t:'restart'}); }
 
@@ -102,10 +102,87 @@ async function verifyJwt(jwt){ if(!NEED_AUTH) return {name:null,uid:null}; if(!j
   const r=await fetch(SB_URL+'/auth/v1/user',{headers:{Authorization:'Bearer '+jwt,apikey:SB_KEY}}); if(!r.ok) throw new Error('Session de compte invalide, reconnecte-toi.');
   const u=await r.json(); return {uid:u.id,name:(u.user_metadata&&(u.user_metadata.pseudo||u.user_metadata.name))||String(u.email||'Joueur').split('@')[0]}; }
 
+
+/* ====================== GROUPES, AMIS EN LIGNE, INVITATIONS ======================
+   Identité : le navigateur envoie le jeton de compte GHOSTLINE (Supabase gl_*) ; le serveur le VÉRIFIE (gl_me) et relit lui-même la liste d'amis (gl_friends_list).
+   Aucune action de groupe n'est acceptée sans identité vérifiée. Groupes, invitations et présence sont en mémoire (perdus si le serveur redémarre).
+   Les demandes d'amis (ajout / acceptation / suppression) restent dans Supabase ; ce serveur les notifie en temps réel (poke) et fournit les statuts. */
+const GL_URL=process.env.GL_SB_URL||'https://zddeylfnqplyhsdbzkoc.supabase.co', GL_KEY=process.env.GL_SB_KEY||'sb_publishable_Vv0pnDcd6dkONZmt3K86jg_lqhh0Iwv';
+async function sbRpc(fn,args){ const r=await fetch(GL_URL+'/rest/v1/rpc/'+fn,{method:'POST',headers:{'Content-Type':'application/json',apikey:GL_KEY,Authorization:'Bearer '+GL_KEY},body:JSON.stringify(args)}); const j=await r.json().catch(()=>null); if(!r.ok) throw new Error((j&&j.message)||('Erreur '+r.status)); return j; }
+const users=new Map(), parties=new Map(), lc=s=>String(s).toLowerCase(), now=()=>Date.now();
+const PARTY_T=new Set(['hello','invite','invite_cancel','invite_reply','join_code','leave_party','kick','leader','pmode','pstart','profile','status','friends_refresh','poke','search','pping']);
+const INV_TTL=90000;
+function pcode(){ const A='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let c; do{ c=''; for(let i=0;i<5;i++) c+=A[Math.random()*A.length|0]; }while(parties.has(c)); return c; }
+function pmax(m){ const t=m&&m.type; if(t==='br') return Math.max(1,Math.min(4,(m.squad|0)||1)); if(t==='tact') return 5; if(t==='dm') return 4; if(t==='train') return 1; return 4; }
+function cleanMode(m){ m=m||{}; const t=['br','tact','dm','train'].includes(m.type)?m.type:'br'; return {type:t,squad:Math.max(1,Math.min(4,m.squad|0||1)),vis:Math.max(0,Math.min(3,m.vis|0)),fmt:Math.max(0,Math.min(3,m.fmt|0)),map:Math.max(-1,Math.min(40,m.map|0))}; }
+const isOn=U=>!!(U&&U.ws&&U.ws.readyState===1);
+function usend(U,o){ if(isOn(U)){ try{ U.ws.send(JSON.stringify(o)); }catch(e){} } }
+function newParty(U){ const P={code:pcode(),leader:U.lc,members:[U.lc],mode:cleanMode(U.mode),invited:new Map(),t0:now(),go:0}; P.max=pmax(P.mode); parties.set(P.code,P); U.party=P; return P; }
+function pview(P){ return {t:'party',code:P.code,leader:users.get(P.leader).pseudo,max:P.max,mode:P.mode,go:P.go>now(),
+  members:P.members.map(k=>{ const u=users.get(k); return {pseudo:u.pseudo,agent:u.agent,st:u.st,on:isOn(u)}; }),
+  invited:[...P.invited.entries()].filter(([k,e])=>e>now()&&users.has(k)).map(([k])=>users.get(k).pseudo)}; }
+function pushParty(P){ const v=pview(P); for(const k of P.members) usend(users.get(k),v); }
+const dirty=new Set();
+function markDirty(U){ if(U) dirty.add(U.lc); }
+function statusOf(O){ if(!isOn(O)) return {st:'off'}; if(O.st==='game') return {st:'game'}; const P=O.party; if(P&&P.members.length>1) return {st:'party',size:P.members.length,max:P.max,code:P.code}; return {st:'menu'}; }
+function friendsView(U){ const out=[]; for(const [k,f] of U.friends){ const O=users.get(k); out.push(Object.assign({pseudo:f.pseudo,rel:f.rel},f.rel==='accepted'?statusOf(O):{})); } return {t:'friends',list:out}; }
+function sendFriends(U){ usend(U,friendsView(U)); }
+function sweepInvites(){ const t=now(); for(const P of parties.values()){ let ch=false; for(const [k,e] of P.invited) if(e<=t){ P.invited.delete(k); const T=users.get(k); if(T) T.invitesIn.delete(P.code); ch=true; } if(ch) pushParty(P); } }
+setInterval(()=>{ sweepInvites(); if(dirty.size){ const ds=[...dirty]; dirty.clear(); for(const U of users.values()){ if(ds.some(k=>U.friends.has(k)&&U.friends.get(k).rel==='accepted')||ds.includes(U.lc)) sendFriends(U); } } },250);
+async function refreshFriends(U){ if(now()-(U.lastRef||0)<700) return; U.lastRef=now(); try{ const j=await sbRpc('gl_friends_list',{p_token:U.token}); const old=U.friends; U.friends=new Map((j||[]).map(f=>[lc(f.pseudo),{pseudo:f.pseudo,rel:f.rel}])); for(const [k,f] of U.friends) if(f.rel==='incoming'&&!(old.get(k)&&old.get(k).rel==='incoming')) usend(U,{t:'friend_req',from:f.pseudo}); sendFriends(U); }catch(e){ if(/Session expir/i.test(e.message)) usend(U,{t:'authfail'}); } }
+function leaveParty(U,fresh){ const P=U.party; if(!P) return; P.members=P.members.filter(k=>k!==U.lc); U.party=null;
+  if(!P.members.length){ parties.delete(P.code); for(const k of P.invited.keys()){ const T=users.get(k); if(T) T.invitesIn.delete(P.code); } }
+  else { if(P.leader===U.lc){ P.leader=P.members[0]; } pushParty(P); for(const k of P.members) markDirty(users.get(k)); }
+  markDirty(U); if(fresh){ const N=newParty(U); usend(U,pview(N)); } }
+function joinParty(U,P){ if(U.party===P) return; leaveParty(U,false); P.members.push(U.lc); P.invited.delete(U.lc); U.party=P; U.invitesIn.delete(P.code); pushParty(P); for(const k of P.members) markDirty(users.get(k)); }
+function dropUser(U){ if(U.ws&&U.ws.readyState===1) return; leaveParty(U,false); for(const P of parties.values()) P.invited.delete(U.lc); users.delete(U.lc); for(const O of users.values()) markDirty(O); markDirty(U); log('compte '+U.pseudo+' hors ligne'); }
+function perr(U,msg){ usend(U,{t:'perr',msg}); }
+async function partyMsg(ws,m){
+  if(m.t==='hello'){ if(ws.U||ws.helloing) return; ws.helloing=true; let j; try{ j=await sbRpc('gl_me',{p_token:String(m.token||'')}); }catch(e){ ws.helloing=false; return ws.send(JSON.stringify({t:'authfail',msg:e.message})); }
+    ws.helloing=false; const pseudo=String(j&&j.pseudo||'').slice(0,14); if(!pseudo) return ws.send(JSON.stringify({t:'authfail',msg:'Compte invalide.'}));
+    let U=users.get(lc(pseudo)); if(U){ if(U.ws&&U.ws!==ws){ try{ U.ws.send(JSON.stringify({t:'dup'})); U.ws.U=null; U.ws.close(); }catch(e){} } clearTimeout(U.offT); U.ws=ws; U.token=String(m.token); }
+    else { U={pseudo,lc:lc(pseudo),token:String(m.token),ws,party:null,friends:new Map(),st:'menu',agent:0,invitesIn:new Map(),mode:null}; users.set(U.lc,U); newParty(U); }
+    ws.U=U; U.agent=Math.max(0,Math.min(AGENTS.length-1,m.agent|0)); U.st='menu';
+    usend(U,{t:'hello_ok',pseudo:U.pseudo}); usend(U,pview(U.party)); for(const [c,e] of U.invitesIn) if(e.exp>now()) usend(U,{t:'invite',from:e.from,code:c,exp:e.exp});
+    pushParty(U.party); markDirty(U); await refreshFriends(U); log('compte '+U.pseudo+' connecté au salon'); return; }
+  const U=ws.U; if(!U) return; if(m.t==='pping') return usend(U,{t:'ppong'});
+  const P=U.party, lead=P&&P.leader===U.lc;
+  switch(m.t){
+  case 'status': { const st=m.st==='game'?'game':'menu'; if(U.st!==st){ U.st=st; pushParty(P); markDirty(U); for(const k of P.members) markDirty(users.get(k)); } break; }
+  case 'profile': { U.agent=Math.max(0,Math.min(AGENTS.length-1,m.agent|0)); pushParty(P); break; }
+  case 'friends_refresh': refreshFriends(U); break;
+  case 'poke': { const T=users.get(lc(m.to||'')); if(!T||T===U) break; if(now()-(U.lastPoke||0)<500) break; U.lastPoke=now(); usend(T,{t:'poke'}); break; }
+  case 'search': { const q=lc(String(m.q||'').trim()); if(q.length<2||now()-(U.lastSearch||0)<400) { usend(U,{t:'results',q,list:[]}); break; } U.lastSearch=now(); const list=[]; for(const O of users.values()){ if(O===U||!isOn(O)||!O.lc.includes(q)) continue; const f=U.friends.get(O.lc); list.push({pseudo:O.pseudo,rel:f?f.rel:'none'}); if(list.length>=8) break; } usend(U,{t:'results',q,list}); break; }
+  case 'invite': { const T=users.get(lc(m.to||'')); if(!lead) return perr(U,'Seul le chef du groupe peut inviter.'); if(!T||!isOn(T)||T===U) return perr(U,'Ce joueur est hors ligne.');
+    const f=U.friends.get(T.lc); if(!f||f.rel!=='accepted') return perr(U,'Ce joueur n’est pas dans tes amis.'); if(P.members.includes(T.lc)) return perr(U,'Ce joueur est déjà dans ton groupe.');
+    if(P.members.length>=P.max) return perr(U,'Groupe complet ('+P.members.length+'/'+P.max+').'); if(T.st==='game') return perr(U,T.pseudo+' est en partie.');
+    if((P.invited.get(T.lc)||0)>now()) return perr(U,'Invitation déjà envoyée à '+T.pseudo+'.'); if(P.invited.size>=8) return perr(U,'Trop d’invitations en attente.');
+    const exp=now()+INV_TTL; P.invited.set(T.lc,exp); T.invitesIn.set(P.code,{from:U.pseudo,exp}); usend(T,{t:'invite',from:U.pseudo,code:P.code,exp}); pushParty(P); break; }
+  case 'invite_cancel': { const T=users.get(lc(m.to||'')); if(!lead||!T) break; if(P.invited.delete(T.lc)){ T.invitesIn.delete(P.code); usend(T,{t:'invite_gone',code:P.code}); pushParty(P); } break; }
+  case 'invite_reply': { const c=String(m.code||''), inv=U.invitesIn.get(c); if(!inv||inv.exp<=now()){ U.invitesIn.delete(c); usend(U,{t:'invite_gone',code:c}); return perr(U,'Cette invitation a expiré.'); } U.invitesIn.delete(c); const Q=parties.get(c);
+    if(!Q){ usend(U,{t:'invite_gone',code:c}); return perr(U,'Ce groupe n’existe plus.'); } Q.invited.delete(U.lc);
+    if(!m.accept){ usend(users.get(Q.leader),{t:'declined',by:U.pseudo}); pushParty(Q); break; }
+    if(Q.members.length>=Q.max){ pushParty(Q); return perr(U,'Le groupe est complet.'); } if(Q.go>now()) return perr(U,'Le groupe vient de lancer une partie.'); joinParty(U,Q); break; }
+  case 'join_code': { const c=String(m.code||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5), Q=parties.get(c); if(!Q) return perr(U,'Aucun groupe avec le code « '+c+' ».'); if(Q===P) return perr(U,'Tu es déjà dans ce groupe.');
+    if(Q.members.length>=Q.max) return perr(U,'Ce groupe est complet ('+Q.members.length+'/'+Q.max+').'); if(Q.go>now()) return perr(U,'Ce groupe vient de lancer une partie.'); joinParty(U,Q); break; }
+  case 'leave_party': leaveParty(U,true); break;
+  case 'kick': { const T=users.get(lc(m.pseudo||'')); if(!lead) return perr(U,'Seul le chef peut expulser.'); if(!T||T===U||!P.members.includes(T.lc)) return perr(U,'Membre introuvable.'); usend(T,{t:'kicked'}); leaveParty(T,true); break; }
+  case 'leader': { const T=users.get(lc(m.pseudo||'')); if(!lead) return perr(U,'Seul le chef peut transférer son rôle.'); if(!T||T===U||!P.members.includes(T.lc)) return perr(U,'Membre introuvable.'); P.leader=T.lc; pushParty(P); break; }
+  case 'pmode': { if(!lead) return; const nm=cleanMode(m.mode), mx=pmax(nm); if(P.members.length>mx){ usend(U,pview(P)); return perr(U,'Ce mode accepte '+mx+' joueur'+(mx>1?'s':'')+' maximum : ton groupe en compte '+P.members.length+'.'); } P.mode=nm; P.max=mx; U.mode=nm; for(const k of [...P.invited.keys()]) if(P.members.length+P.invited.size>mx&&P.invited.size) { /* invitations conservées : vérifiées à l'acceptation */ } pushParty(P); break; }
+  case 'pstart': { if(!lead) return perr(U,'Seul le chef peut lancer la partie.'); const nm=cleanMode(m.mode||P.mode), mx=pmax(nm); P.mode=nm; P.max=mx; if(P.members.length>mx) return perr(U,'Ce mode accepte '+mx+' joueur'+(mx>1?'s':'')+' maximum : ton groupe en compte '+P.members.length+'.');
+    if(P.members.length<2) return perr(U,'Lance la partie normalement : tu es seul dans le groupe.');
+    if(!(nm.type==='dm'&&nm.vis>=1)) return perr(U,'Ce mode n’est pas encore jouable en ligne. Seul le Deathmatch en ligne permet de jouer ensemble pour le moment.');
+    if(!MAPS.length) return perr(U,'Aucune carte disponible.'); const r=newRoom(true,nm.map>=0?nm.map:null); P.go=now()+20000; log('groupe '+P.code+' → salle '+r.code+' ('+P.members.length+' joueurs)');
+    for(const k of P.members) usend(users.get(k),{t:'go',room:r.code}); pushParty(P); break; }
+  }
+}
+function partyClose(ws){ const U=ws.U; if(!U||U.ws!==ws) return; markDirty(U); for(const k of (U.party?U.party.members:[])) markDirty(users.get(k)); if(U.party) pushParty(U.party); U.offT=setTimeout(()=>dropUser(U),10000); }
+
 /* ---------- connexions ---------- */
 wss.on('connection',ws=>{
   let me=null, room=null; ws.on('error',()=>{});
   ws.on('message',async raw=>{ let m; try{ m=JSON.parse(raw); }catch(e){ return; }
+    if(m&&PARTY_T.has(m.t)){ try{ await partyMsg(ws,m); }catch(e){ log('erreur groupe '+e.message); } return; }
     if(m.t==='join'&&!me&&!ws.joining){ if(!m.token){ ws.joining=true; try{ const v=await verifyJwt(m.jwt); if(v.name) m.name=v.name; m.uid=v.uid; }catch(e){ ws.joining=false; return ws.send(JSON.stringify({t:'err',msg:e.message})); } ws.joining=false; if(me) return; }
       if(m.token){ for(const r of rooms.values()) for(const p of r.players.values()) if(p.token===m.token){ me=p; room=r; p.ws=ws; p.disc=0; log(p.name+' reconnecté'); send(p,Object.assign(roomInfo(r,p),{reconnect:true})); return; } return ws.send(JSON.stringify({t:'err',msg:'Session expirée.'})); }
       if(m.priv){ if(m.code){ room=rooms.get(String(m.code).toUpperCase()); if(!room){ return ws.send(JSON.stringify({t:'err',msg:'Salle introuvable : '+m.code})); } } else room=newRoom(true,m.map>=0?m.map:null); }
@@ -117,6 +194,6 @@ wss.on('connection',ws=>{
     else if(m.t==='ping') ws.send(JSON.stringify({t:'pong',c:m.c}));
     else if(m.t==='leave'){ room.players.delete(me.id); me=null; room=null; }
   });
-  ws.on('close',()=>{ if(me&&room&&room.players.has(me.id)){ me.disc=Date.now(); me.input.fire=false; me.input.mx=me.input.my=0; log(me.name+' déconnecté (réservé 30 s)'); } });
+  ws.on('close',()=>{ partyClose(ws); if(me&&room&&room.players.has(me.id)){ me.disc=Date.now(); me.input.fire=false; me.input.mx=me.input.my=0; log(me.name+' déconnecté (réservé 30 s)'); } });
 });
 srv.listen(PORT,()=>{ console.log('DUEL — serveur prêt : http://localhost:'+PORT+'  (WebSocket ws://localhost:'+PORT+')'); });
