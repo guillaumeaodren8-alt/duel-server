@@ -27,15 +27,15 @@ function cast(M,ox,oy,dx,dy){ let mx=Math.floor(ox),my=Math.floor(oy); const ddx
 /* ---------- salles ---------- */
 const rooms=new Map(); let nextId=1;
 function code(){ const A='ABCDEFGHJKLMNPQRSTUVWXYZ'; let c; do{ c=''; for(let i=0;i<4;i++) c+=A[Math.random()*A.length|0]; }while(rooms.has(c)); return c; }
-function newRoom(priv,mapId,opt){ const M=MAPS[(mapId!=null&&MAPS[mapId])?mapId:Math.random()*MAPS.length|0], r={code:code(),priv,M,players:new Map(),tick:0,t0:Date.now(),state:'live',endAt:0,events:[],hist:[],time:MATCH_SECS}; if(opt&&opt.fmt) r.tm={fmt:opt.fmt,need:opt.need,tk:[0,0],tickets:new Map(),size:opt.size||[0,0]}; rooms.set(r.code,r); log('salle '+r.code+(priv?' (privée)':' (publique)')+' carte '+M.name); return r; }
+function newRoom(priv,mapId,opt){ const M=MAPS[(mapId!=null&&MAPS[mapId])?mapId:Math.random()*MAPS.length|0], r={code:code(),priv,M,players:new Map(),tick:0,t0:Date.now(),state:'live',endAt:0,events:[],hist:[],time:MATCH_SECS}; if(opt&&opt.fmt) r.tm={fmt:opt.fmt,need:opt.need,tk:[0,0],tickets:new Map(),size:opt.size||[0,0]}; if(opt&&opt.sp) r.sp={atk:0,round:0,score:[0,0],need:SP_HALF+1,ph:'wait',t:SP_WAIT,planted:false,sx:0,sy:0,st:0,total:opt.total||2}; rooms.set(r.code,r); log('salle '+r.code+(priv?' (privée)':' (publique)')+' carte '+M.name); return r; }
 function log(s){ console.log(new Date().toISOString().slice(11,19)+' '+s); }
-function spawnPoint(r,p){ if(process.env.DUEL_TEST){ const L=r.M.spawns[0]; return L[(p.id*2)%L.length]; } const own=(r.tm&&(p.team===0||p.team===1)&&r.M.spawns[p.team]&&r.M.spawns[p.team].length)?r.M.spawns[p.team]:null; const all=own||r.M.spawns[0].concat(r.M.spawns[1]); const sc=all.map(s=>{ let m=1e9; for(const o of r.players.values()){ if(o===p||!o.alive||(r.tm&&o.team===p.team)) continue; m=Math.min(m,Math.hypot(o.x-s[0],o.y-s[1])); } return {s,m}; }).sort((a,b)=>b.m-a.m); return sc[Math.random()*Math.min(4,sc.length)|0].s; }
+function spawnPoint(r,p){ if(process.env.DUEL_TEST){ const L=r.M.spawns[0]; return L[(p.id*2)%L.length]; } const side=r.sp?(p.team===r.sp.atk?0:1):p.team, own=(r.tm&&(p.team===0||p.team===1)&&r.M.spawns[side]&&r.M.spawns[side].length)?r.M.spawns[side]:null; const all=own||r.M.spawns[0].concat(r.M.spawns[1]); const sc=all.map(s=>{ let m=1e9; for(const o of r.players.values()){ if(o===p||!o.alive||(r.tm&&o.team===p.team)) continue; m=Math.min(m,Math.hypot(o.x-s[0],o.y-s[1])); } return {s,m}; }).sort((a,b)=>b.m-a.m); return sc[Math.random()*Math.min(4,sc.length)|0].s; }
 function respawn(r,p){ const s=spawnPoint(r,p), W=WEAPONS[p.weapon], A=AGENTS[p.agent]; Object.assign(p,{x:s[0],y:s[1],z:0,vx:0,vy:0,vz:0,a:Math.random()*6.28,pitch:0,hp:A.hp,maxhp:A.hp,alive:true,respawnT:0,spawnT:1.5,cur:0,ammo:[W.mag,WEAPONS[5].mag],reload:0,cd:0,abCd:0,boost:0,dash:0,shieldT:0,tele:(p.tele||0)+1}); }
 function addPlayer(r,ws,j,fid){ const id=fid||nextId++, p={id,token:crypto.randomBytes(8).toString('hex'),name:String(j.name||'Joueur').slice(0,14),agent:Math.max(0,Math.min(AGENTS.length-1,j.agent|0)),weapon:Math.max(0,Math.min(4,j.weapon|0)),ws,team:(j.team===0||j.team===1)?j.team:undefined,kills:0,deaths:0,input:{mx:0,my:0,a:0,pitch:0,fire:false,jump:false,crouch:false,seq:0},ack:0,crouch:0,disc:0,lastFire:false,hist:[]};
   r.players.set(id,p); respawn(r,p); return p; }
 function send(p,o){ if(p.ws&&p.ws.readyState===1){ try{ p.ws.send(JSON.stringify(o)); }catch(e){} } }
 function bcast(r,o){ for(const p of r.players.values()) send(p,o); }
-function roomInfo(r,p){ return {t:'welcome',id:p.id,token:p.token,code:r.code,priv:r.priv,map:r.M.id,mapName:r.M.name,kills:r.tm?r.tm.need:KILLS,time:r.time,players:r.players.size,team:p.team,fmt:r.tm?r.tm.fmt:undefined}; }
+function roomInfo(r,p){ return {t:'welcome',id:p.id,token:p.token,code:r.code,priv:r.priv,map:r.M.id,mapName:r.M.name,kills:r.tm?r.tm.need:KILLS,time:r.time,players:r.players.size,team:p.team,fmt:r.tm?r.tm.fmt:undefined,sp:r.sp?{atk:r.sp.atk,need:r.sp.need,half:SP_HALF,sites:SP_SITES}:undefined}; }
 
 /* ---------- IA : des bots comblent les places vides (au moins MINP combattants par salle) ---------- */
 const MINP=+process.env.DUEL_MINP||6, BOTN=['Kira','Odin','Lynx','Mako','Zed','Vex','Juno','Rook','Echo','Axel','Nyx','Sol'];
@@ -53,19 +53,19 @@ function botThink(r,p,dt){ const i=p.input, bs=p.bs; if(!p.alive){ i.fire=false;
 function stepPlayer(r,p,dt){
   const M=r.M, i=p.input, A=AGENTS[p.agent], W=WEAPONS[p.cur===1?5:p.weapon];
   p.cd=Math.max(0,p.cd-dt); p.abCd=Math.max(0,p.abCd-dt); p.boost=Math.max(0,p.boost-dt); p.dash=Math.max(0,p.dash-dt); p.shieldT=Math.max(0,p.shieldT-dt); p.spawnT=Math.max(0,(p.spawnT||0)-dt); p.flash=Math.max(0,(p.flash||0)-dt);
-  if(!p.alive){ p.respawnT-=dt; if(p.respawnT<=0&&r.state==='live') respawn(r,p); return; }
+  if(!p.alive){ p.respawnT-=dt; if(p.respawnT<=0&&r.state==='live'&&!r.sp) respawn(r,p); return; }
   p.a=+i.a||0; p.pitch=Math.max(-.6,Math.min(.6,+i.pitch||0)); p.crouch+=((i.crouch?1:0)-p.crouch)*Math.min(1,dt*10);
-  let mx=Math.max(-1,Math.min(1,+i.mx||0)), my=Math.max(-1,Math.min(1,+i.my||0)); const l=Math.hypot(mx,my); if(l>1){mx/=l;my/=l;}
+  const lock=r.sp&&r.sp.ph!=='live', nofire=r.sp&&r.sp.ph!=='live'; let mx=lock?0:Math.max(-1,Math.min(1,+i.mx||0)), my=lock?0:Math.max(-1,Math.min(1,+i.my||0)); const l=Math.hypot(mx,my); if(l>1){mx/=l;my/=l;}
   const fx=Math.cos(p.a), fy=Math.sin(p.a), wx=fx*my-fy*mx, wy=fy*my+fx*mx, spd=WALK*A.spd*(1-p.crouch*.5)*(p.boost>0?1.25:1);
   if(p.dash>0){ p.vx=p.dx*WALK*2.6; p.vy=p.dy*WALK*2.6; } else { const k=Math.min(1,dt*(p.z>gh(M,p.x,p.y)+.01?3:9)); p.vx+=(wx*spd-p.vx)*k; p.vy+=(wy*spd-p.vy)*k; }
   move(M,p,p.vx*dt,p.vy*dt);
-  const g=gh(M,p.x,p.y); if(i.jump&&p.vz===0&&p.z<=g+.01&&p.crouch<.4) p.vz=2.6;
+  const g=gh(M,p.x,p.y); if(i.jump&&!lock&&p.vz===0&&p.z<=g+.01&&p.crouch<.4) p.vz=2.6;
   if(p.z>g+.001||p.vz>0){ p.vz-=9.5*dt; p.z+=p.vz*dt; if(p.z<=g&&p.vz<=0){ p.z=g; p.vz=0; } } else if(p.z<g) p.z=Math.min(g,p.z+dt*2.6); else p.z=g;
   if(p.reload>0){ p.reload-=dt; if(p.reload<=0){ p.reload=0; p.ammo[p.cur]=(p.cur?WEAPONS[5]:WEAPONS[p.weapon]).mag; } }
   if(i.reload&&!p.reload&&p.ammo[p.cur]<W.mag){ p.reload=W.reload; i.reload=false; }
-  if(i.sw){ p.cur=1-p.cur; p.reload=0; p.cd=Math.max(p.cd,.35); i.sw=false; }
+  if(i.sw&&p.noprim){ i.sw=false; } if(i.sw){ p.cur=1-p.cur; p.reload=0; p.cd=Math.max(p.cd,.35); i.sw=false; }
   if(i.ab&&p.abCd<=0){ const k=A.ab; p.abCd=A.cd; if(k==='heal') p.hp=Math.min(p.maxhp,p.hp+50); else if(k==='shield') p.shieldT=4; else if(k==='boost') p.boost=3; else if(k==='dash'){ p.dash=.25; const ll=Math.hypot(p.vx,p.vy); p.dx=ll>.2?p.vx/ll:fx; p.dy=ll>.2?p.vy/ll:fy; } i.ab=false; }
-  const trig=i.fire&&(W.auto||!p.lastFire); p.lastFire=i.fire;
+  const trig=i.fire&&!nofire&&(W.auto||!p.lastFire); p.lastFire=i.fire;
   if(trig&&p.cd<=0&&!p.reload){ if(p.ammo[p.cur]>0) fire(r,p,W); else if(!p.reload) p.reload=W.reload; }
   p.hist.push({t:r.tick,x:p.x,y:p.y,z:p.z}); if(p.hist.length>12) p.hist.shift();
 }
@@ -80,21 +80,48 @@ function fire(r,e,W){
     if(best){ const zone=(bz>HEAD_Z&&bp<.16)?'head':(bz<LEG_Z?'leg':'body'); let dmg=W.dmg*W.hb[zone]; if(W.falloff) dmg*=Math.max(.25,1-bt/9); damage(r,best,e,dmg,zone==='head'); } }
 }
 function i_ads(){ return false; }
-function damage(r,v,src,amt,head){ if(!v.alive||v.spawnT>0) return; if(v.shieldT>0) amt*=.4; const before=v.hp; v.hp-=amt; const wi=src.cur?5:src.weapon; r.events.push({t:'hit',src:src.id,dst:v.id,hp:Math.max(0,Math.round(v.hp)),head:!!head,d:Math.max(1,Math.round(Math.min(amt,before))),w:wi});
-  if(v.hp<=0){ v.hp=0; v.alive=false; v.respawnT=2.8; v.deaths++; src.kills++; r.events.push({t:'kill',src:src.id,dst:v.id,head:!!head,w:wi}); if(r.tm){ r.tm.tk[src.team]++; if(r.tm.tk[src.team]>=r.tm.need) endMatch(r); } else if(src.kills>=KILLS) endMatch(r); } }
-function endMatch(r){ if(r.state!=='live') return; r.state='ended'; r.endAt=Date.now()+12000; const rank=[...r.players.values()].sort((a,b)=>b.kills-a.kills||a.deaths-b.deaths).map(p=>({id:p.id,name:p.name,k:p.kills,d:p.deaths})); let tmx; if(r.tm){ const a=r.tm.tk[0], b=r.tm.tk[1], w=r.tm.forfeit!=null?r.tm.forfeit:(a>b?0:b>a?1:-1); tmx={tk:r.tm.tk.slice(),win:w,fmt:r.tm.fmt}; } bcast(r,{t:'end',rank,tm:tmx}); log('salle '+r.code+' terminée, vainqueur '+(tmx?('équipe '+tmx.win):(rank[0]&&rank[0].name))); }
-function resetMatch(r){ if(r.tm){ r.tm.tk=[0,0]; r.tm.forfeit=null; } r.state='live'; r.time=MATCH_SECS; r.t0=Date.now(); for(const p of r.players.values()){ p.kills=0; p.deaths=0; respawn(r,p); } bcast(r,{t:'restart'}); }
+function damage(r,v,src,amt,head){ if(!v.alive||v.spawnT>0) return; if(r.sp&&r.sp.ph!=='live') return; if(v.shieldT>0) amt*=.4; if(v.armor>0){ const ab=Math.min(v.armor,amt*.5); v.armor-=ab; amt-=ab; } const before=v.hp; v.hp-=amt; const wi=src.cur?5:src.weapon; r.events.push({t:'hit',src:src.id,dst:v.id,hp:Math.max(0,Math.round(v.hp)),head:!!head,d:Math.max(1,Math.round(Math.min(amt,before))),w:wi});
+  if(v.hp<=0){ v.hp=0; v.alive=false; v.respawnT=2.8; v.deaths++; src.kills++; r.events.push({t:'kill',src:src.id,dst:v.id,head:!!head,w:wi}); if(r.sp){ /* manches gérées par spTick */ } else if(r.tm){ r.tm.tk[src.team]++; if(r.tm.tk[src.team]>=r.tm.need) endMatch(r); } else if(src.kills>=KILLS) endMatch(r); } }
+function endMatch(r){ if(r.state!=='live') return; r.state='ended'; r.endAt=Date.now()+12000; const rank=[...r.players.values()].sort((a,b)=>b.kills-a.kills||a.deaths-b.deaths).map(p=>({id:p.id,name:p.name,k:p.kills,d:p.deaths})); let tmx; if(r.sp) r.tm.tk=r.sp.score.slice(); if(r.tm){ const a=r.tm.tk[0], b=r.tm.tk[1], w=r.tm.forfeit!=null?r.tm.forfeit:(a>b?0:b>a?1:-1); tmx={tk:r.tm.tk.slice(),win:w,fmt:r.tm.fmt,sp:!!r.sp}; } bcast(r,{t:'end',rank,tm:tmx}); log('salle '+r.code+' terminée, vainqueur '+(tmx?('équipe '+tmx.win):(rank[0]&&rank[0].name))); }
+function resetMatch(r){ if(r.tm){ r.tm.tk=[0,0]; r.tm.forfeit=null; } if(r.sp){ Object.assign(r.sp,{atk:0,round:0,score:[0,0],ph:'wait',t:3,planted:false}); } r.state='live'; r.time=MATCH_SECS; r.t0=Date.now(); for(const p of r.players.values()){ p.kills=0; p.deaths=0; respawn(r,p); } bcast(r,{t:'restart'}); }
+
+
+/* ====================== SPIKE EN LIGNE (manches, achats, pose / désamorçage) ====================== */
+const SP_HALF=3, SP_ROUND=100, SP_PLANT=3.2, SP_DEFUSE=5, SP_FUSE=+process.env.DUEL_FUSE||40, SP_FAST=!!process.env.DUEL_SPFAST, SP_WAIT=45, SP_SITES=[{n:'A',x:50.5,y:7.5,r:2.6},{n:'B',x:50.5,y:36.5,r:2.6}];
+const SP_PRICES=[[1,1600],[2,1900],[0,2900],[3,3300],[4,4500],[-1,650]];
+const teamPlayers=(r,t)=>[...r.players.values()].filter(p=>p.team===t), aliveN=(r,t)=>teamPlayers(r,t).filter(p=>p.alive).length;
+function spStartRound(r){ const S=r.sp; if(S.round===SP_HALF){ S.atk=1-S.atk; for(const p of r.players.values()){ p.money=1000; p.noprim=true; p.armor=0; } r.events.push({t:'side',atk:S.atk}); }
+  S.round++; S.planted=false; S.ph='freeze'; S.t=SP_FAST?1:((S.round===1||S.round===SP_HALF+1)?9:7); r.time=SP_ROUND;
+  for(const p of r.players.values()){ if(p.money==null){ p.money=1000; p.noprim=true; p.armor=0; } p.plantT=p.defT=0; respawn(r,p); p.spawnT=0; if(p.noprim) p.cur=1; }
+  r.events.push({t:'rstart',rd:S.round,atk:S.atk}); }
+function spEnd(r,w,why){ const S=r.sp; if(S.ph==='roundEnd'||r.state!=='live') return; S.ph='roundEnd'; S.t=SP_FAST?.5:3.8; S.planted=false; if(w>=0) S.score[w]++;
+  for(const p of r.players.values()){ p.money=Math.min(9000,(p.money||0)+(p.team===w?3000:1900)); if(!p.alive){ p.noprim=true; p.armor=0; } p.plantT=p.defT=0; }
+  r.events.push({t:'rend',w,why,sc:S.score.slice()}); if(w>=0&&S.score[w]>=S.need) endMatch(r); }
+function spBuy(r,p,i){ const S=r.sp; if(!S||(S.ph!=='freeze')||!p.alive) return; const pr=SP_PRICES[i]; if(!pr||(p.money||0)<pr[1]) return send(p,{t:'bought',ok:0,mo:p.money}); if(pr[0]<0){ if(p.armor>=50) return; p.armor=50; } else { p.weapon=pr[0]; p.noprim=false; p.cur=0; p.ammo[0]=WEAPONS[pr[0]].mag; p.reload=0; } p.money-=pr[1]; send(p,{t:'bought',ok:1,mo:p.money,w:p.noprim?5:p.weapon,ar:p.armor}); }
+function spTick(r,dt){ const S=r.sp;
+  if(S.ph==='wait'){ S.t-=dt; if(humans(r)>=S.total||S.t<=0){ if(teamPlayers(r,0).length&&teamPlayers(r,1).length) spStartRound(r); else S.t=5; } return; }
+  if(S.ph==='freeze'){ S.t-=dt; if(S.t<=0){ S.ph='live'; S.t=0; r.time=SP_ROUND; } return; }
+  if(S.ph==='roundEnd'){ S.t-=dt; if(S.t<=0) spStartRound(r); return; }
+  r.time-=dt; S.t=r.time; const at=S.atk, df=1-at, aA=aliveN(r,at), aD=aliveN(r,df);
+  for(const p of r.players.values()){ const i=p.input, still=Math.hypot(+i.mx||0,+i.my||0)<.2;
+    if(!p.alive||!i.use||!still){ p.plantT=0; p.defT=0; continue; }
+    if(p.team===at&&!S.planted){ const st=SP_SITES.find(s=>Math.hypot(p.x-s.x,p.y-s.y)<s.r); if(st){ p.plantT=(p.plantT||0)+dt; if(p.plantT>=SP_PLANT){ S.planted=true; S.sx=p.x; S.sy=p.y; S.st=SP_FUSE; p.plantT=0; p.money=Math.min(9000,(p.money||0)+300); r.events.push({t:'plant',x:+p.x.toFixed(2),y:+p.y.toFixed(2),site:st.n,by:p.id}); } } else p.plantT=0; }
+    else if(p.team===df&&S.planted&&Math.hypot(p.x-S.sx,p.y-S.sy)<1.5){ p.defT=(p.defT||0)+dt; if(p.defT>=SP_DEFUSE){ r.events.push({t:'defuse',by:p.id}); return spEnd(r,df,'SPIKE DÉSAMORCÉ'); } } else p.defT=0; }
+  if(S.planted){ S.st-=dt; if(S.st<=0){ S.planted=false; r.events.push({t:'boom',x:+S.sx.toFixed(2),y:+S.sy.toFixed(2)}); for(const p of r.players.values()){ if(!p.alive) continue; const d=Math.hypot(p.x-S.sx,p.y-S.sy); if(d<5){ p.hp-=Math.round(220*(1-d/5)); if(p.hp<=0){ p.hp=0; p.alive=false; p.deaths++; r.events.push({t:'kill',src:p.id,dst:p.id,head:false,w:5}); } } } return spEnd(r,at,'EXPLOSION DU SPIKE'); }
+    if(aD===0) return spEnd(r,at,'DÉFENSEURS ÉLIMINÉS'); }
+  else { if(aD===0) return spEnd(r,at,'DÉFENSEURS ÉLIMINÉS'); if(aA===0) return spEnd(r,df,'ATTAQUANTS ÉLIMINÉS'); if(r.time<=0) return spEnd(r,df,'TEMPS ÉCOULÉ'); } }
 
 setInterval(()=>{ const dt=1/TICK;
   for(const r of rooms.values()){
     r.tick++; if(r.tick%30===0) fillBots(r); for(const p of r.players.values()) if(p.bot) botThink(r,p,dt);
-    if(r.state==='live'){ r.time-=dt; if(r.time<=0) endMatch(r); }
+    if(r.sp){ if(r.state==='live') spTick(r,dt); }
+    else if(r.state==='live'){ r.time-=dt; if(r.time<=0) endMatch(r); }
     else if(Date.now()>r.endAt) resetMatch(r);
     for(const [id,p] of r.players){ if(!p.bot&&p.disc&&Date.now()-p.disc>30000){ r.players.delete(id); log('joueur '+p.name+' retiré (déconnecté)'); continue; } if(r.state==='live'||p.alive) stepPlayer(r,p,dt); }
-    if(r.tm&&r.state==='live'){ const c=[0,0]; for(const p of r.players.values()) if(p.team===0||p.team===1) c[p.team]++; for(let t=0;t<2;t++) if(r.tm.size[t]>0&&c[t]===0){ r.tm.forfeit=1-t; endMatch(r); break; } }
+    if(r.tm&&r.state==='live'){ const c=[0,0]; for(const p of r.players.values()) if(p.team===0||p.team===1) c[p.team]++; r.tm.seen=r.tm.seen||[false,false]; for(let t=0;t<2;t++) if(c[t]>0) r.tm.seen[t]=true; for(let t=0;t<2;t++) if(r.tm.size[t]>0&&c[t]===0&&(r.tm.seen[t]||Date.now()-r.t0>120000)){ r.tm.forfeit=1-t; endMatch(r); break; } }
     if(!humans(r)&&Date.now()-r.t0>60000){ rooms.delete(r.code); log('salle '+r.code+' fermée'); continue; }
-    if(r.tick%SNAP_EVERY===0){ const ps=[...r.players.values()].map(p=>({id:p.id,x:+p.x.toFixed(3),y:+p.y.toFixed(3),z:+p.z.toFixed(3),a:+p.a.toFixed(3),p:+p.pitch.toFixed(3),hp:Math.round(p.hp),al:p.alive?1:0,w:p.cur?5:p.weapon,k:p.kills,d:p.deaths,n:p.name,ag:p.agent,fl:p.flash>0?1:0,sh:p.shieldT>0?1:0,am:p.ammo[p.cur],ack:p.ack,tl:p.tele,rl:p.reload>0?1:0,tm:p.team}));
-      const msg={t:'snap',tick:r.tick,time:Math.round(r.time*10)/10,st:r.state,ps,ev:r.events}; if(r.tm) msg.tk=r.tm.tk; r.events=[]; const s=JSON.stringify(msg); for(const p of r.players.values()) if(p.ws&&p.ws.readyState===1) p.ws.send(s); }
+    if(r.tick%SNAP_EVERY===0){ const ps=[...r.players.values()].map(p=>({id:p.id,x:+p.x.toFixed(3),y:+p.y.toFixed(3),z:+p.z.toFixed(3),a:+p.a.toFixed(3),p:+p.pitch.toFixed(3),hp:Math.round(p.hp),al:p.alive?1:0,w:p.cur?5:p.weapon,k:p.kills,d:p.deaths,n:p.name,ag:p.agent,fl:p.flash>0?1:0,sh:p.shieldT>0?1:0,am:p.ammo[p.cur],ack:p.ack,tl:p.tele,rl:p.reload>0?1:0,tm:p.team,mo:p.money,ar:Math.round(p.armor||0),pw:p.noprim?5:p.weapon,pp:r.sp?+((p.plantT||0)/SP_PLANT+(p.defT||0)/SP_DEFUSE).toFixed(2):undefined}));
+      const msg={t:'snap',tick:r.tick,time:Math.round(r.time*10)/10,st:r.state,ps,ev:r.events}; if(r.tm) msg.tk=r.sp?r.sp.score:r.tm.tk; if(r.sp) msg.sp={ph:r.sp.ph,t:+Math.max(0,r.sp.t).toFixed(1),rd:r.sp.round,atk:r.sp.atk,pl:r.sp.planted?[+r.sp.sx.toFixed(2),+r.sp.sy.toFixed(2),+Math.max(0,r.sp.st).toFixed(1)]:0}; r.events=[]; const s=JSON.stringify(msg); for(const p of r.players.values()) if(p.ws&&p.ws.readyState===1) p.ws.send(s); }
   } },1000/TICK);
 
 /* ---------- comptes : vérification du jeton Supabase (si SUPABASE_URL / SUPABASE_ANON_KEY définis) ---------- */
@@ -114,12 +141,13 @@ const users=new Map(), parties=new Map(), lc=s=>String(s).toLowerCase(), now=()=
 const PARTY_T=new Set(['hello','invite','invite_cancel','invite_reply','join_code','leave_party','kick','leader','pmode','pstart','profile','status','friends_refresh','poke','search','pping','pteam']);
 const INV_TTL=90000, TEAMFMT={'1v1':[1,1],'2v2':[2,2],'1v2':[1,2]}, TEAMNEED={'1v1':10,'2v2':20,'1v2':15};
 function pcode(){ const A='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let c; do{ c=''; for(let i=0;i<5;i++) c+=A[Math.random()*A.length|0]; }while(parties.has(c)); return c; }
-function pmax(m){ const t=m&&m.type; if(t==='br') return Math.max(1,Math.min(4,(m.squad|0)||1)); if(t==='tact') return 5; if(t==='dm'){ const f=TEAMFMT[m.team]; return f?f[0]+f[1]:4; } if(t==='train') return 1; return 4; }
-function cleanMode(m){ m=m||{}; const t=['br','tact','dm','train'].includes(m.type)?m.type:'br'; return {type:t,squad:Math.max(1,Math.min(4,m.squad|0||1)),vis:Math.max(0,Math.min(3,m.vis|0)),fmt:Math.max(0,Math.min(3,m.fmt|0)),map:Math.max(-1,Math.min(40,m.map|0)),team:(t==='dm'&&TEAMFMT[m.team])?m.team:''}; }
+function pmax(m){ const t=m&&m.type; if(t==='br') return Math.max(1,Math.min(4,(m.squad|0)||1)); if(t==='tact') return m.team==='sp'?4:5; if(t==='dm'){ const f=TEAMFMT[m.team]; return f?f[0]+f[1]:4; } if(t==='train') return 1; return 4; }
+function cleanMode(m){ m=m||{}; const t=['br','tact','dm','train'].includes(m.type)?m.type:'br'; return {type:t,squad:Math.max(1,Math.min(4,m.squad|0||1)),vis:Math.max(0,Math.min(3,m.vis|0)),fmt:Math.max(0,Math.min(3,m.fmt|0)),map:Math.max(-1,Math.min(40,m.map|0)),team:(t==='dm'&&TEAMFMT[m.team])?m.team:(t==='tact'&&(m.vis|0)>=1?'sp':'')}; }
 const isOn=U=>!!(U&&U.ws&&U.ws.readyState===1);
 function usend(U,o){ if(isOn(U)){ try{ U.ws.send(JSON.stringify(o)); }catch(e){} } }
 function newParty(U){ const P={code:pcode(),leader:U.lc,members:[U.lc],mode:cleanMode(U.mode),invited:new Map(),t0:now(),go:0}; P.max=pmax(P.mode); parties.set(P.code,P); U.party=P; return P; }
-function fixTeams(P){ const f=TEAMFMT[P.mode.team]; if(!f){ P.teams=null; return; } const T=P.teams||(P.teams=new Map()); for(const k of [...T.keys()]) if(!P.members.includes(k)) T.delete(k);
+function fixTeams(P){ if(P.mode.team==='sp'){ const T=P.teams||(P.teams=new Map()); for(const k of [...T.keys()]) if(!P.members.includes(k)) T.delete(k); const cnt=[0,0]; for(const k of P.members){ const t=T.get(k); if(t===0||t===1) cnt[t]++; else T.delete(k); } for(const k of P.members){ if(T.has(k)) continue; const t=cnt[0]<=cnt[1]?0:1; T.set(k,t); cnt[t]++; } return; }
+  const f=TEAMFMT[P.mode.team]; if(!f){ P.teams=null; return; } const T=P.teams||(P.teams=new Map()); for(const k of [...T.keys()]) if(!P.members.includes(k)) T.delete(k);
   const cnt=[0,0]; for(const k of P.members){ const t=T.get(k); if(t===0||t===1){ if(cnt[t]<f[t]) cnt[t]++; else T.delete(k); } else T.delete(k); }
   for(const k of P.members){ if(T.has(k)) continue; const t=cnt[0]<f[0]?0:(cnt[1]<f[1]?1:-1); if(t>=0){ T.set(k,t); cnt[t]++; } } }
 function pview(P){ fixTeams(P); return {t:'party',code:P.code,leader:users.get(P.leader).pseudo,max:P.max,mode:P.mode,go:P.go>now(),
@@ -173,18 +201,21 @@ async function partyMsg(ws,m){
   case 'kick': { const T=users.get(lc(m.pseudo||'')); if(!lead) return perr(U,'Seul le chef peut expulser.'); if(!T||T===U||!P.members.includes(T.lc)) return perr(U,'Membre introuvable.'); usend(T,{t:'kicked'}); leaveParty(T,true); break; }
   case 'leader': { const T=users.get(lc(m.pseudo||'')); if(!lead) return perr(U,'Seul le chef peut transférer son rôle.'); if(!T||T===U||!P.members.includes(T.lc)) return perr(U,'Membre introuvable.'); P.leader=T.lc; pushParty(P); break; }
   case 'pmode': { if(!lead) return; const nm=cleanMode(m.mode), mx=pmax(nm); if(P.members.length>mx){ usend(U,pview(P)); return perr(U,'Ce mode accepte '+mx+' joueur'+(mx>1?'s':'')+' maximum : ton groupe en compte '+P.members.length+'.'); } P.mode=nm; P.max=mx; U.mode=nm; for(const k of [...P.invited.keys()]) if(P.members.length+P.invited.size>mx&&P.invited.size) { /* invitations conservées : vérifiées à l'acceptation */ } pushParty(P); break; }
-  case 'pteam': { if(!lead) return perr(U,'Seul le chef peut composer les équipes.'); const T=users.get(lc(m.pseudo||'')), f=TEAMFMT[P.mode.team]; if(!f) return perr(U,'Choisis d’abord un format d’équipes (1v1, 2v2 ou 1v2).'); if(!T||!P.members.includes(T.lc)) return perr(U,'Membre introuvable.'); const want=m.team===1?1:0; fixTeams(P); const cur=P.teams.get(T.lc);
+  case 'pteam': { if(!lead) return perr(U,'Seul le chef peut composer les équipes.'); const T=users.get(lc(m.pseudo||'')), f=TEAMFMT[P.mode.team];
+    if(P.mode.team==='sp'){ if(!T||!P.members.includes(T.lc)) return perr(U,'Membre introuvable.'); fixTeams(P); const want=m.team===1?1:0; P.teams.set(T.lc,want); pushParty(P); break; }
+    if(!f) return perr(U,'Choisis d’abord un format d’équipes (1v1, 2v2 ou 1v2).'); if(!T||!P.members.includes(T.lc)) return perr(U,'Membre introuvable.'); const want=m.team===1?1:0; fixTeams(P); const cur=P.teams.get(T.lc);
     if(cur===want){ pushParty(P); break; } const inWant=P.members.filter(k=>P.teams.get(k)===want);
     if(inWant.length>=f[want]){ const other=inWant.find(k=>k!==P.leader&&k!==T.lc)||inWant.find(k=>k!==T.lc); if(!other) return perr(U,'Équipe pleine.'); P.teams.set(other,cur===undefined?(want===0?1:0):cur); }
     P.teams.set(T.lc,want); pushParty(P); break; }
   case 'pstart': { if(!lead) return perr(U,'Seul le chef peut lancer la partie.'); const nm=cleanMode(m.mode||P.mode), mx=pmax(nm); P.mode=nm; P.max=mx; if(P.members.length>mx) return perr(U,'Ce mode accepte '+mx+' joueur'+(mx>1?'s':'')+' maximum : ton groupe en compte '+P.members.length+'.');
     if(P.members.length<2) return perr(U,'Lance la partie normalement : tu es seul dans le groupe.');
-    if(!(nm.type==='dm'&&nm.vis>=1)) return perr(U,'Ce mode n’est pas encore jouable en ligne. Seul le Deathmatch en ligne permet de jouer ensemble pour le moment.');
-    if(!MAPS.length) return perr(U,'Aucune carte disponible.'); let opt=null; if(nm.team){ const f=TEAMFMT[nm.team]; fixTeams(P); const c=[0,0]; for(const k of P.members){ const t=P.teams.get(k); if(t===0||t===1) c[t]++; }
+    if(!((nm.type==='dm'&&nm.vis>=1)||(nm.type==='tact'&&nm.team==='sp'))) return perr(U,'Ce mode n’est pas encore jouable en ligne. Seul le Deathmatch en ligne permet de jouer ensemble pour le moment.');
+    if(!MAPS.length) return perr(U,'Aucune carte disponible.'); let opt=null; if(nm.team==='sp'){ fixTeams(P); const c=[0,0]; for(const k of P.members) c[P.teams.get(k)]++; if(P.members.length<2) return perr(U,'Le Spike en ligne demande au moins 2 joueurs.'); if(!c[0]||!c[1]) return perr(U,'Il faut au moins un joueur dans chaque équipe : ouvre ⚔ Équipes pour les composer.'); opt={fmt:'spike',need:SP_HALF+1,size:c,sp:true,total:P.members.length}; }
+    else if(nm.team){ const f=TEAMFMT[nm.team]; fixTeams(P); const c=[0,0]; for(const k of P.members){ const t=P.teams.get(k); if(t===0||t===1) c[t]++; }
       if(P.members.length!==f[0]+f[1]) return perr(U,'Pour un '+nm.team+', il faut exactement '+(f[0]+f[1])+' joueurs dans le groupe (tu en as '+P.members.length+').');
       if(c[0]!==f[0]||c[1]!==f[1]) return perr(U,'Les équipes ne sont pas correctes pour un '+nm.team+' : '+f[0]+' joueur(s) dans l’équipe 1 et '+f[1]+' dans l’équipe 2.'); opt={fmt:nm.team,need:TEAMNEED[nm.team],size:f}; }
-    const r=newRoom(true,nm.map>=0?nm.map:null,opt); P.go=now()+20000; log('groupe '+P.code+' → salle '+r.code+' ('+P.members.length+' joueurs)');
-    for(const k of P.members){ const u=users.get(k), g={t:'go',room:r.code}; if(opt){ g.ticket=crypto.randomBytes(8).toString('hex'); g.team=P.teams.get(k); g.fmt=nm.team; r.tm.tickets.set(g.ticket,{team:g.team,name:u.pseudo}); } usend(u,g); } pushParty(P); break; }
+    const r=newRoom(true,nm.map>=0&&MAPS[nm.map]?nm.map:null,opt); P.go=now()+20000; log('groupe '+P.code+' → salle '+r.code+' ('+P.members.length+' joueurs)');
+    for(const k of P.members){ const u=users.get(k), g={t:'go',room:r.code}; if(opt){ g.ticket=crypto.randomBytes(8).toString('hex'); g.team=P.teams.get(k); g.fmt=nm.team==='sp'?'sp':nm.team; r.tm.tickets.set(g.ticket,{team:g.team,name:u.pseudo}); } usend(u,g); } pushParty(P); break; }
   }
 }
 function partyClose(ws){ const U=ws.U; if(!U||U.ws!==ws) return; markDirty(U); for(const k of (U.party?U.party.members:[])) markDirty(users.get(k)); if(U.party) pushParty(U.party); U.offT=setTimeout(()=>dropUser(U),10000); }
@@ -202,8 +233,10 @@ wss.on('connection',ws=>{
       if(humans(room)>=MAXP){ room=null; return ws.send(JSON.stringify({t:'err',msg:'Salle pleine (8 joueurs max).'})); }
       me=addPlayer(room,ws,m); send(me,roomInfo(room,me)); log(me.name+' a rejoint '+room.code+' ('+room.players.size+' joueurs)'); return; }
     if(!me||!room) return;
-    if(m.t==='in'){ const i=me.input; i.mx=m.mx; i.my=m.my; i.a=m.a; i.pitch=m.p; i.fire=!!m.fire; i.jump=!!m.jump; i.crouch=!!m.crouch; if(m.reload) i.reload=true; if(m.sw) i.sw=true; if(m.ab) i.ab=true; if(m.seq>me.ack) me.ack=m.seq; }
+    if(m.t==='in'){ const i=me.input; i.mx=m.mx; i.my=m.my; i.a=m.a; i.pitch=m.p; i.fire=!!m.fire; i.jump=!!m.jump; i.crouch=!!m.crouch; i.use=!!m.use; if(m.reload) i.reload=true; if(m.sw) i.sw=true; if(m.ab) i.ab=true; if(m.seq>me.ack) me.ack=m.seq; }
     else if(m.t==='ping') ws.send(JSON.stringify({t:'pong',c:m.c}));
+    else if(m.t==='dbg'&&process.env.DUEL_TEST){ me.x=+m.x; me.y=+m.y; }
+    else if(m.t==='buy'&&room.sp) spBuy(room,me,m.i|0);
     else if(m.t==='leave'){ room.players.delete(me.id); me=null; room=null; }
   });
   ws.on('close',()=>{ partyClose(ws); if(me&&room&&room.players.has(me.id)){ me.disc=Date.now(); me.input.fire=false; me.input.mx=me.input.my=0; log(me.name+' déconnecté (réservé 30 s)'); } });
