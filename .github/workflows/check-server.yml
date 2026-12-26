@@ -1,0 +1,29 @@
+# Vérifie le serveur à chaque push ; déclenche le déploiement Render si un « Deploy Hook » est configuré.
+# Configuration (une seule fois, par toi) : Render > service > Settings > Deploy Hook > copier l'URL,
+# puis GitHub > repo > Settings > Secrets and variables > Actions > New secret : RENDER_DEPLOY_HOOK = cette URL.
+name: check-server
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - run: npm install --omit=dev
+      - run: node --check server.js
+      - name: Démarrage + réponse HTTP
+        run: |
+          PORT=8099 node server.js & PID=$!
+          sleep 3
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8099/)
+          kill $PID
+          test "$code" = "200"
+      - name: Déploiement Render (si hook configuré)
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -n "$HOOK" ]; then curl -fsS -X POST "$HOOK"; echo "Déploiement demandé"; else echo "Pas de deploy hook : déploiement manuel sur Render"; fi
